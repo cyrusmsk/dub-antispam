@@ -39,12 +39,12 @@
  */
 module antispam.context;
 
-import antispam.rules.author : AuthorContext;
+import antispam.rules.author : AuthorContext, isActivePackage;
 import antispam.rules.code : CodeStats;
 import antispam.rules.dependencies : DepInfo, analyzeDependencies;
 import antispam.json_span;
-import antispam.rules.package_info : PackageFacts, maxDependencies, parsePackage, setRepoFromUrl;
-import antispam.rules.readme : analyzeReadme;
+import antispam.rules.package_info : PackageFacts, maxDependencies, parsePackageObject, setRepoFromUrl;
+import antispam.rules.readme : ReadmeStats, analyzeReadme;
 import antispam.rules.scoring : Evaluation, RepoContext, ScoringConfig, scorePackage;
 import antispam.text;
 import antispam.time_util : parseIso8601, parseIsoYear;
@@ -70,47 +70,122 @@ long lookupLong(Str object, Str key)
 }
 
 private pure nothrow @nogc @safe
-uint lookupUint(Str object, Str key)
+uint uintValue(JsonSpan val)
 {
-    long value = lookupLong(object, key);
-    return value < 0 ? 0 : cast(uint) value;
+    long v = val.longValue();
+    return v < 0 ? 0 : cast(uint) v;
+}
+
+/// True only when the span holds a JSON boolean (`true`/`false`):
+/// span-level equivalent of the old object `findBool`: non-boolean = absent.
+private pure nothrow @nogc @safe
+bool boolValue(JsonSpan val, out bool outValue)
+{
+    Str raw = trim(val.raw);
+    if (ieq(raw, "true"))
+    {
+        outValue = true;
+        return true;
+    }
+    if (ieq(raw, "false"))
+    {
+        outValue = false;
+        return true;
+    }
+    return false;
 }
 
 private pure nothrow @nogc @safe
-void parseAuthor(Str object, ref AuthorContext author)
+void parseAuthor(Str object, long now, ref AuthorContext author)
 {
-    author.otherPackageCount = lookupUint(object, "otherPackageCount");
-    author.otherActivePackageCount = lookupUint(object, "otherActivePackageCount");
-    author.otherRecentPackageCount = lookupUint(object, "otherRecentPackageCount");
-    author.otherZeroDownloadPackages = lookupUint(object, "otherZeroDownloadPackages");
-    author.otherTotalDownloads = lookupLong(object, "otherTotalDownloads");
-    author.otherBestDownloads = lookupLong(object, "otherBestDownloads");
-    author.otherTotalStars = lookupLong(object, "otherTotalStars");
-    author.firstPackageYear = lookupUint(object, "firstPackageYear");
-
     Str registered;
-    if (findString(object, "registeredAt", registered))
+    JsonSpan otherPackages;
+    bool haveOtherPackages = false;
+
+    bool seenCount = false, seenActive = false, seenRecent = false, seenZero = false;
+    bool seenTotal = false, seenBest = false, seenStars = false, seenYear = false;
+    bool seenRegistered = false;
+    auto cursor = ObjectCursor(object);
+    Str key;
+    JsonSpan val;
+    while (cursor.next(key, val))
     {
-        uint y = parseIsoYear(registered);
-        if (y > 0) author.firstPackageYear = y;
+        if (!seenCount && ieq(key, "otherPackageCount"))
+        {
+            seenCount = true;
+            author.otherPackageCount = uintValue(val);
+        }
+        else if (!seenActive && ieq(key, "otherActivePackageCount"))
+        {
+            seenActive = true;
+            author.otherActivePackageCount = uintValue(val);
+        }
+        else if (!seenRecent && ieq(key, "otherRecentPackageCount"))
+        {
+            seenRecent = true;
+            author.otherRecentPackageCount = uintValue(val);
+        }
+        else if (!seenZero && ieq(key, "otherZeroDownloadPackages"))
+        {
+            seenZero = true;
+            author.otherZeroDownloadPackages = uintValue(val);
+        }
+        else if (!seenTotal && ieq(key, "otherTotalDownloads"))
+        {
+            seenTotal = true;
+            author.otherTotalDownloads = val.longValue();
+        }
+        else if (!seenBest && ieq(key, "otherBestDownloads"))
+        {
+            seenBest = true;
+            author.otherBestDownloads = val.longValue();
+        }
+        else if (!seenStars && ieq(key, "otherTotalStars"))
+        {
+            seenStars = true;
+            author.otherTotalStars = val.longValue();
+        }
+        else if (!seenYear && ieq(key, "firstPackageYear"))
+        {
+            seenYear = true;
+            author.firstPackageYear = uintValue(val);
+        }
+        else if (!seenRegistered && ieq(key, "registeredAt"))
+        {
+            seenRegistered = true;
+            if (val.isString)
+                registered = val.stringValue();
+        }
+        else if (!haveOtherPackages && ieq(key, "otherPackages"))
+        {
+            haveOtherPackages = true;
+            otherPackages = val;
+        }
     }
 
-    JsonSpan other;
-    if (findField(object, "otherPackages", other) && other.isArray)
+    uint y = parseIsoYear(registered);
+    if (y > 0)
+        author.firstPackageYear = y;
+
+    if (haveOtherPackages && otherPackages.isArray)
     {
         uint count, active, zeroDl;
         long totalDl, bestDl;
-        auto cursor = ArrayCursor(other.raw);
+        auto ac = ArrayCursor(otherPackages.raw);
         JsonSpan item;
-        while (cursor.next(item))
+        while (ac.next(item))
         {
             if (!item.isObject) continue;
             ++count;
             long dl = lookupLong(item.raw, "downloads");
             if (dl == 0) ++zeroDl;
-            else ++active;
             totalDl += dl;
             if (dl > bestDl) bestDl = dl;
+
+            // Same definition as the dump path: recency of the last version,
+            // never the download count.
+            if (isActivePackage(lookupLong(item.raw, "lastVersionUnix"), now))
+                ++active;
         }
         if (count > 0 && author.otherPackageCount == 0)
         {
@@ -127,22 +202,42 @@ private pure nothrow @nogc @safe
 void parseRepo(Str object, ref RepoContext repo)
 {
     Str createdAt;
-    if (findString(object, "createdAt", createdAt))
+    long createdUnix = 0, now = 0;
+    bool seenCreated = false, seenCreatedUnix = false, seenNow = false;
+    auto cursor = ObjectCursor(object);
+    Str key;
+    JsonSpan val;
+    while (cursor.next(key, val))
     {
-        long t = parseIso8601(createdAt);
-        if (t > 0)
+        if (!seenCreated && ieq(key, "createdAt"))
         {
-            repo.hasCreatedAt = true;
-            repo.createdAtUnix = t;
+            seenCreated = true;
+            if (val.isString)
+                createdAt = val.stringValue();
+        }
+        else if (!seenCreatedUnix && ieq(key, "createdAtUnix"))
+        {
+            seenCreatedUnix = true;
+            createdUnix = val.longValue();
+        }
+        else if (!seenNow && ieq(key, "nowUnix"))
+        {
+            seenNow = true;
+            now = val.longValue();
         }
     }
-    long createdUnix = lookupLong(object, "createdAtUnix");
+
+    long t = parseIso8601(createdAt);
+    if (t > 0)
+    {
+        repo.hasCreatedAt = true;
+        repo.createdAtUnix = t;
+    }
     if (createdUnix > 0)
     {
         repo.hasCreatedAt = true;
         repo.createdAtUnix = createdUnix;
     }
-    long now = lookupLong(object, "nowUnix");
     if (now > 0)
         repo.nowUnix = now;
 }
@@ -150,33 +245,126 @@ void parseRepo(Str object, ref RepoContext repo)
 private pure nothrow @nogc @safe
 void parseCode(Str object, ref CodeStats code)
 {
-    bool explicitAvailable;
-    bool hasAvailable = findBool(object, "available", explicitAvailable);
-    bool hasGit;
-    if (findBool(object, "hasGit", hasGit))
-        code.hasGit = hasGit;
+    bool hasAvailable = false, hasGit = false;
+    bool availableValue = false, gitValue = false;
+    uint sourceLines = 0;
 
-    code.fileCount = lookupUint(object, "fileCount");
-    code.dFileCount = lookupUint(object, "dFileCount");
-    code.testFiles = lookupUint(object, "testFiles");
-    code.buildFiles = lookupUint(object, "buildFiles");
-    code.totalBytes = lookupUint(object, "totalBytes");
-    code.dBytes = lookupUint(object, "dBytes");
-    code.lineCount = lookupUint(object, "lineCount");
-    code.codeLines = lookupUint(object, "codeLines");
+    bool seenAvailable = false, seenHasGit = false;
+    bool seenFileCount = false, seenDFileCount = false, seenTestFiles = false;
+    bool seenBuildFiles = false, seenTotalBytes = false, seenDBytes = false;
+    bool seenLineCount = false, seenCodeLines = false, seenSourceLines = false;
+    bool seenCommentLines = false, seenBlankLines = false;
+    bool seenDeclarationCount = false, seenImportCount = false, seenUnittestBlocks = false;
+    bool seenFirstCommit = false, seenLastCommit = false, seenOldestFile = false;
+    auto cursor = ObjectCursor(object);
+    Str key;
+    JsonSpan val;
+    while (cursor.next(key, val))
+    {
+        if (!seenAvailable && ieq(key, "available"))
+        {
+            seenAvailable = true;
+            hasAvailable = boolValue(val, availableValue);
+        }
+        else if (!seenHasGit && ieq(key, "hasGit"))
+        {
+            seenHasGit = true;
+            hasGit = boolValue(val, gitValue);
+        }
+        else if (!seenFileCount && ieq(key, "fileCount"))
+        {
+            seenFileCount = true;
+            code.fileCount = uintValue(val);
+        }
+        else if (!seenDFileCount && ieq(key, "dFileCount"))
+        {
+            seenDFileCount = true;
+            code.dFileCount = uintValue(val);
+        }
+        else if (!seenTestFiles && ieq(key, "testFiles"))
+        {
+            seenTestFiles = true;
+            code.testFiles = uintValue(val);
+        }
+        else if (!seenBuildFiles && ieq(key, "buildFiles"))
+        {
+            seenBuildFiles = true;
+            code.buildFiles = uintValue(val);
+        }
+        else if (!seenTotalBytes && ieq(key, "totalBytes"))
+        {
+            seenTotalBytes = true;
+            code.totalBytes = uintValue(val);
+        }
+        else if (!seenDBytes && ieq(key, "dBytes"))
+        {
+            seenDBytes = true;
+            code.dBytes = uintValue(val);
+        }
+        else if (!seenLineCount && ieq(key, "lineCount"))
+        {
+            seenLineCount = true;
+            code.lineCount = uintValue(val);
+        }
+        else if (!seenCodeLines && ieq(key, "codeLines"))
+        {
+            seenCodeLines = true;
+            code.codeLines = uintValue(val);
+        }
+        else if (!seenSourceLines && ieq(key, "sourceLines"))
+        {
+            seenSourceLines = true;
+            sourceLines = uintValue(val);
+        }
+        else if (!seenCommentLines && ieq(key, "commentLines"))
+        {
+            seenCommentLines = true;
+            code.commentLines = uintValue(val);
+        }
+        else if (!seenBlankLines && ieq(key, "blankLines"))
+        {
+            seenBlankLines = true;
+            code.blankLines = uintValue(val);
+        }
+        else if (!seenDeclarationCount && ieq(key, "declarationCount"))
+        {
+            seenDeclarationCount = true;
+            code.declarationCount = uintValue(val);
+        }
+        else if (!seenImportCount && ieq(key, "importCount"))
+        {
+            seenImportCount = true;
+            code.importCount = uintValue(val);
+        }
+        else if (!seenUnittestBlocks && ieq(key, "unittestBlocks"))
+        {
+            seenUnittestBlocks = true;
+            code.unittestBlocks = uintValue(val);
+        }
+        else if (!seenFirstCommit && ieq(key, "firstCommitUnix"))
+        {
+            seenFirstCommit = true;
+            code.firstCommitUnix = val.longValue();
+        }
+        else if (!seenLastCommit && ieq(key, "lastCommitUnix"))
+        {
+            seenLastCommit = true;
+            code.lastCommitUnix = val.longValue();
+        }
+        else if (!seenOldestFile && ieq(key, "oldestFileAddedUnix"))
+        {
+            seenOldestFile = true;
+            code.oldestFileAddedUnix = val.longValue();
+        }
+    }
+
+    if (hasGit)
+        code.hasGit = gitValue;
     if (code.codeLines == 0)
-        code.codeLines = lookupUint(object, "sourceLines");
-    code.commentLines = lookupUint(object, "commentLines");
-    code.blankLines = lookupUint(object, "blankLines");
-    code.declarationCount = lookupUint(object, "declarationCount");
-    code.importCount = lookupUint(object, "importCount");
-    code.unittestBlocks = lookupUint(object, "unittestBlocks");
-    code.firstCommitUnix = lookupLong(object, "firstCommitUnix");
-    code.lastCommitUnix = lookupLong(object, "lastCommitUnix");
-    code.oldestFileAddedUnix = lookupLong(object, "oldestFileAddedUnix");
+        code.codeLines = sourceLines;
 
     if (hasAvailable)
-        code.available = explicitAvailable;
+        code.available = availableValue;
     else
         code.available = code.fileCount > 0 || code.dFileCount > 0 ||
             code.lineCount > 0 || code.firstCommitUnix > 0;
@@ -192,12 +380,8 @@ void addDep(Str name, long downloads, ref ScoreRequest req)
 }
 
 private pure nothrow @nogc @safe
-void parseDependencies(Str object, ref ScoreRequest req)
+void parseDependencies(JsonSpan deps, ref ScoreRequest req)
 {
-    JsonSpan deps;
-    if (!findField(object, "dependencies", deps))
-        return;
-
     if (deps.isObject)
     {
         auto cursor = ObjectCursor(deps.raw);
@@ -238,49 +422,88 @@ bool parseScoreRequest(Str json, out ScoreRequest req)
     if (!parseRoot(json, root) || !root.isObject)
         return false;
 
+    // One pass over the wrapper members, collecting spans; the sub-objects
+    // are parsed afterwards in dependency order (`parseAuthor` needs
+    // `repo.nowUnix`). First occurrence of a duplicate key wins.
+    JsonSpan packageSpan, repoSpan, authorSpan, codeSpan, depsSpan, configSpan;
+    Str repoUrl;
+    bool hasPackage = false, hasRepoUrl = false, hasRepo = false;
+    bool hasAuthor = false, hasCode = false, hasDeps = false, hasConfig = false;
+    auto cursor = ObjectCursor(root.raw);
+    Str key;
+    JsonSpan val;
+    while (cursor.next(key, val))
+    {
+        if (!hasPackage && ieq(key, "package"))
+        {
+            hasPackage = true;
+            packageSpan = val;
+        }
+        else if (!hasRepoUrl && ieq(key, "repoUrl"))
+        {
+            hasRepoUrl = true;
+            if (val.isString)
+                repoUrl = val.stringValue();
+        }
+        else if (!hasRepo && ieq(key, "repo"))
+        {
+            hasRepo = true;
+            repoSpan = val;
+        }
+        else if (!hasAuthor && ieq(key, "author"))
+        {
+            hasAuthor = true;
+            authorSpan = val;
+        }
+        else if (!hasCode && ieq(key, "code"))
+        {
+            hasCode = true;
+            codeSpan = val;
+        }
+        else if (!hasDeps && ieq(key, "dependencies"))
+        {
+            hasDeps = true;
+            depsSpan = val;
+        }
+        else if (!hasConfig && ieq(key, "config"))
+        {
+            hasConfig = true;
+            configSpan = val;
+        }
+    }
+
     Str packageJson = root.raw;
-    JsonSpan packageSpan;
-    if (findField(root.raw, "package", packageSpan))
+    if (hasPackage)
     {
         if (!packageSpan.isObject)
             return false;
         packageJson = packageSpan.raw;
     }
 
-    if (!parsePackage(packageJson, req.packageFacts))
+    if (!parsePackageObject(packageJson, req.packageFacts))
         return false;
     if (req.packageFacts.name.length == 0 &&
         req.packageFacts.owner.length == 0 &&
         req.packageFacts.versionCount == 0)
         return false;
 
-    // Proposal convenience: top-level git repo link.
-    if (!req.packageFacts.hasRepository)
-    {
-        Str repoUrl;
-        if (findString(root.raw, "gitRepo", repoUrl) ||
-            findString(root.raw, "git", repoUrl) ||
-            findString(root.raw, "repoUrl", repoUrl) ||
-            findString(root.raw, "repository", repoUrl))
-            setRepoFromUrl(repoUrl, req.packageFacts);
-    }
+    // Proposal convenience: top-level repo URL.
+    if (!req.packageFacts.hasRepository && hasRepoUrl)
+        setRepoFromUrl(repoUrl, req.packageFacts);
 
-    JsonSpan authorSpan;
-    if (findField(root.raw, "author", authorSpan) && authorSpan.isObject)
-        parseAuthor(authorSpan.raw, req.author);
-
-    JsonSpan repoSpan;
-    if (findField(root.raw, "repo", repoSpan) && repoSpan.isObject)
+    if (hasRepo && repoSpan.isObject)
         parseRepo(repoSpan.raw, req.repo);
 
-    JsonSpan codeSpan;
-    if (findField(root.raw, "code", codeSpan) && codeSpan.isObject)
+    if (hasAuthor && authorSpan.isObject)
+        parseAuthor(authorSpan.raw, req.repo.nowUnix, req.author);
+
+    if (hasCode && codeSpan.isObject)
         parseCode(codeSpan.raw, req.repo.code);
 
-    parseDependencies(root.raw, req);
+    if (hasDeps)
+        parseDependencies(depsSpan, req);
 
-    JsonSpan configSpan;
-    if (findField(root.raw, "config", configSpan) && configSpan.isObject)
+    if (hasConfig && configSpan.isObject)
     {
         long threshold = lookupLong(configSpan.raw, "spamThreshold");
         if (threshold > 0 && threshold <= 100)
@@ -291,11 +514,12 @@ bool parseScoreRequest(Str json, out ScoreRequest req)
     return true;
 }
 
-/// Run all signals on an already-parsed request.
+/// Run all signals on an already-parsed request. `readme` is also returned:
+/// the wasm writer reports readme facts that the aggregate score drops.
 pure nothrow @nogc @trusted
-Evaluation evaluateRequest(const ref ScoreRequest req)
+Evaluation evaluateRequest(const ref ScoreRequest req, out ReadmeStats readme)
 {
-    auto readme = analyzeReadme(req.packageFacts.readme);
+    readme = analyzeReadme(req.packageFacts.readme);
     auto deps = analyzeDependencies(&req.packageFacts,
         req.depInfos[0 .. req.depInfoCount]);
     return scorePackage(&req.packageFacts, req.author, deps, readme,
@@ -310,8 +534,57 @@ bool evaluateJson(Str json, out Evaluation evaluation)
     ScoreRequest req;
     if (!parseScoreRequest(json, req))
         return false;
-    evaluation = evaluateRequest(req);
+    ReadmeStats readme;
+    evaluation = evaluateRequest(req, readme);
     return true;
+}
+
+unittest
+{
+    // `otherActivePackageCount` must mean the same thing in both entry points:
+    // a package whose last version falls inside the active window. Inferring it
+    // from downloads is a different property, and makes the same author score
+    // differently depending on which caller sent the context.
+    enum json = q{
+    {
+      "package": {"name":"pkg","owner":"o"},
+      "author": {"otherPackages":[
+        {"name":"recent","downloads":5000,"lastVersionUnix":1795000000},
+        {"name":"abandoned","downloads":5000,"lastVersionUnix":1000000000}
+      ]},
+      "repo": {"nowUnix":1796000000}
+    }};
+    ScoreRequest req;
+    assert(parseScoreRequest(json, req));
+    assert(req.author.otherPackageCount == 2);
+    assert(req.author.otherActivePackageCount == 1,
+        "only the recently updated package may count as active");
+    assert(req.author.otherZeroDownloadPackages == 0);
+    assert(req.author.otherTotalDownloads == 10_000);
+
+    // Downloads alone must never imply "active".
+    enum downloadsOnly = q{
+    {
+      "package": {"name":"pkg","owner":"o"},
+      "author": {"otherPackages":[{"name":"a","downloads":5000}]},
+      "repo": {"nowUnix":1796000000}
+    }};
+    ScoreRequest req2;
+    assert(parseScoreRequest(downloadsOnly, req2));
+    assert(req2.author.otherPackageCount == 1);
+    assert(req2.author.otherActivePackageCount == 0,
+        "downloads must not be used to infer an active package");
+
+    // Without a current timestamp the window cannot be evaluated.
+    enum noNow = q{
+    {
+      "package": {"name":"pkg","owner":"o"},
+      "author": {"otherPackages":[
+        {"name":"a","downloads":1,"lastVersionUnix":1795000000}]}
+    }};
+    ScoreRequest req3;
+    assert(parseScoreRequest(noNow, req3));
+    assert(req3.author.otherActivePackageCount == 0);
 }
 
 unittest

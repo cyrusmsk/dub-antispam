@@ -10,7 +10,7 @@ module antispam.dump;
 import std.file : exists, isDir, readText;
 import std.path : buildPath;
 
-import antispam.rules.author : AuthorContext;
+import antispam.rules.author : AuthorContext, isActivePackage;
 import antispam.rules.code : CodeStats;
 import antispam.rules.dependencies : DepInfo, DepStats, analyzeDependencies;
 import antispam.json_span;
@@ -18,10 +18,9 @@ import antispam.rules.package_info : PackageFacts, maxDependencies, parsePackage
 import antispam.rules.readme : ReadmeStats, analyzeReadme;
 import antispam.repo : analyzeRepository;
 import antispam.rules.scoring : Evaluation, RepoContext, ScoringConfig, scorePackage;
-import antispam.text : Str;
+import antispam.text : Str, toLowerAscii;
 
 private enum secondsPerDay = 86400L;
-private enum activeWindowDays = 730L;
 private enum recentWindowDays = 90L;
 
 struct DumpData
@@ -65,8 +64,7 @@ string asString(Str s)
 private pure nothrow @nogc @safe
 bool isActive(const ref PackageFacts p, long now)
 {
-    return p.lastVersionUnix > 0 &&
-        p.lastVersionUnix >= now - activeWindowDays * secondsPerDay;
+    return isActivePackage(p.lastVersionUnix, now);
 }
 
 private pure nothrow @nogc @safe
@@ -170,21 +168,34 @@ private AuthorAggregate[string] aggregateAuthors(const PackageFacts[] packages,
     return agg;
 }
 
+/**
+ * Case-folded lookup key for a package name. `analyzeDependencies` matches
+ * dependency names with `ieq`, so the index has to be case-insensitive too or
+ * a name that differs only in case reads as "unknown".
+ */
+private string depKey(Str name)
+{
+    auto lowered = new char[name.length];
+    foreach (i, c; name)
+        lowered[i] = toLowerAscii(c);
+    return cast(string) lowered;
+}
+
+/// Map every package name to that package's own download count.
 private long[string] buildDependencyIndex(const PackageFacts[] packages)
 {
     long[string] downloads;
 
     foreach (ref p; packages)
     {
-        foreach (i; 0 .. p.depCount)
-        {
-            string key = asString(p.depNames[i]);
-            auto slot = key in downloads;
-            if (slot is null)
-                downloads[key] = p.downloadsTotal;
-            else if (p.downloadsTotal > *slot)
-                *slot = p.downloadsTotal;
-        }
+        if (p.name.length == 0)
+            continue;
+        string key = depKey(p.name);
+        auto slot = key in downloads;
+        if (slot is null)
+            downloads[key] = p.downloadsTotal;
+        else if (p.downloadsTotal > *slot)
+            *slot = p.downloadsTotal;
     }
 
     return downloads;
@@ -217,13 +228,113 @@ private DepInfo[] dependencyContext(const ref PackageFacts p,
     {
         if (n >= maxDependencies)
             break;
-        string key = asString(p.depNames[i]);
+        string key = depKey(p.depNames[i]);
         auto slot = key in index;
         long downloads = slot is null ? 0 : *slot;
         buffer[n] = DepInfo(p.depNames[i], downloads);
         ++n;
     }
     return buffer[0 .. n];
+}
+
+unittest
+{
+    // A dependency's popularity must come from that dependency's own download
+    // count. Indexing the downloads of the packages that depend on it instead
+    // makes a popular dependency look unknown whenever its only dependent has
+    // no downloads. Name lookup must also be case-insensitive, because
+    // `analyzeDependencies` matches with `ieq`.
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+
+    enum json = `[
+      {"owner":"o","name":"dep","stats":{"downloads":{"total":500000}},
+       "versions":[{"date":"2020-01-01T00:00:00Z","version":"1.0.0",
+         "info":{"name":"dep","description":"a dependency","license":"MIT",
+                 "authors":["a"]}}]},
+      {"owner":"p","name":"user","stats":{"downloads":{"total":0}},
+       "versions":[{"date":"2020-01-01T00:00:00Z","version":"1.0.0",
+         "info":{"name":"user","description":"a user","license":"MIT",
+                 "authors":["a"],"dependencies":{"Dep":"~>1.0.0"}}}]}
+    ]`;
+
+    auto path = buildPath(tempDir(), "dub-antispam-depindex-test.json");
+    write(path, json);
+    scope(exit) remove(path);
+
+    auto scored = scoreDump(loadDump(path), ScoringConfig.init, 1_700_000_000);
+
+    const(ScoredPackage)* user = null;
+    foreach (ref sp; scored)
+        if (sp.facts.name == "user")
+            user = &sp;
+
+    assert(user !is null, "package 'user' was not scored");
+    assert(user.deps.count == 1);
+    assert(user.deps.unknownCount == 0,
+        "dependency with 500000 own downloads was treated as unknown");
+    assert(user.deps.popularCount == 1,
+        "dependency with 500000 own downloads was not counted as popular");
+}
+
+unittest
+{
+    // A package name from the dump must never reach outside `reposDir`:
+    // `analyzeRepository` walks the directory it is given and runs `git -C` on
+    // it, so a name such as `../outside` would scan an arbitrary path.
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+
+    auto root = buildPath(tempDir(), "dub-antispam-traversal-test");
+    if (exists(root))
+        rmdirRecurse(root);
+    mkdirRecurse(root);
+    scope(exit) rmdirRecurse(root);
+
+    auto repos = buildPath(root, "repos");
+    mkdirRecurse(repos);
+
+    // The directory a "../" in the package name would resolve to.
+    auto outside = buildPath(root, "outside");
+    mkdirRecurse(outside);
+    write(buildPath(outside, "secret.d"), "module secret;\nvoid main() {}\n");
+
+    auto dumpPath = buildPath(root, "dump.json");
+    write(dumpPath, `[{"owner":"o","name":"../outside",
+      "versions":[{"date":"2020-01-01T00:00:00Z","version":"1.0.0",
+        "info":{"name":"../outside","description":"d","license":"MIT",
+                "authors":["a"]}}]}]`);
+
+    auto scored = scoreDump(loadDump(dumpPath), ScoringConfig.init,
+        1_700_000_000, repos);
+
+    assert(scored.length == 1);
+    assert(!scored[0].code.available,
+        "a package name containing ../ must not scan outside reposDir");
+    assert(!scored[0].evaluation.signals.codeAvailable,
+        "a package name containing ../ must not scan outside reposDir");
+}
+
+/**
+ * True when `name` is safe to use as a single directory entry under a
+ * repositories root.
+ *
+ * Package names come from the registry, so a name containing a separator or
+ * `..` would let `analyzeRepository` walk — and run `git -C` on — a directory
+ * outside the repositories root.
+ */
+private bool isSafeRepoDirName(Str name) pure nothrow @safe
+{
+    if (name.length == 0 || name.length > 128)
+        return false;
+    foreach (c; name)
+    {
+        // `/` and `\` are separators, `:` is a drive letter or an NTFS
+        // alternate-data-stream marker, NUL truncates a path in C APIs.
+        if (c == '/' || c == '\\' || c == ':' || c == 0)
+            return false;
+    }
+    return name != "." && name != "..";
 }
 
 /// Score every package in the dump. Repo creation dates are not in the dump,
@@ -258,7 +369,7 @@ ScoredPackage[] scoreDump(const DumpData dump, ScoringConfig config,
         auto readme = analyzeReadme(p.readme);
         RepoContext repo;
         repo.nowUnix = now;
-        if (reposDir.length > 0)
+        if (reposDir.length > 0 && isSafeRepoDirName(p.name))
         {
             auto repoPath = buildPath(reposDir, asString(p.name));
             if (exists(repoPath) && isDir(repoPath))

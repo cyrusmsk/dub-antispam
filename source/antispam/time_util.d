@@ -42,6 +42,19 @@ private int daysInMonth(int y, int m)
     return days[m];
 }
 
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// days_from_civil). O(1); replaces a loop over every year since 1970.
+private pure nothrow @nogc @safe
+long daysFromCivil(long y, long m, long d)
+{
+    y -= m <= 2;
+    immutable era = (y >= 0 ? y : y - 399) / 400;
+    immutable yoe = y - era * 400; // [0, 399]
+    immutable doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    immutable doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
 /// Return Unix seconds, or 0 when the timestamp cannot be parsed.
 pure nothrow @nogc @safe
 long parseIso8601(Str timestamp)
@@ -73,12 +86,7 @@ long parseIso8601(Str timestamp)
         mi < 0 || mi > 59 || sec < 0 || sec > 60)
         return 0;
 
-    long days = 0;
-    foreach (year; 1970 .. y)
-        days += isLeapYear(year) ? 366 : 365;
-    foreach (month; 1 .. mo)
-        days += daysInMonth(y, month);
-    days += d - 1;
+    immutable days = daysFromCivil(y, mo, d);
 
     return days * 86400 + cast(long) h * 3600 + cast(long) mi * 60 + sec;
 }
@@ -91,4 +99,52 @@ uint parseIsoYear(Str timestamp)
         return 0;
     int y = readDigits(timestamp, 0, 4);
     return y > 0 ? cast(uint) y : 0;
+}
+
+unittest
+{
+    // Hand-derived Unix seconds, not computed with the code under test.
+    assert(parseIso8601("1970-01-01T00:00:00Z") == 0);
+    assert(parseIso8601("2019-01-01T00:00:00Z") == 1_546_300_800);
+    assert(parseIso8601("2020-01-01T00:00:00Z") == 1_577_836_800);
+    assert(parseIso8601("2020-01-01T00:00:01Z") == 1_577_836_801);
+    assert(parseIso8601("2020-06-15T12:30:45Z") ==
+        1_577_836_800 + 166 * 86400 + 12 * 3600 + 30 * 60 + 45);
+    assert(parseIso8601("2025-11-28T12:00:00Z") == 1764331200);
+    assert(parseIso8601("2025-12-01T00:00:00Z") == 1764547200);
+}
+
+unittest
+{
+    // Leap years: 2020 and 2000 have a 29th of February, 2021 and 2100 do not.
+    assert(parseIso8601("2020-02-29T00:00:00Z") > 0);
+    assert(parseIso8601("2000-02-29T00:00:00Z") > 0);
+    assert(parseIso8601("2021-02-29T00:00:00Z") == 0,
+        "2021 is not a leap year");
+    assert(parseIso8601("2100-02-29T00:00:00Z") == 0,
+        "2100 is not a leap year");
+}
+
+unittest
+{
+    // Malformed input returns 0 rather than a bogus timestamp.
+    assert(parseIso8601("") == 0);
+    assert(parseIso8601("not a timestamp") == 0);
+    assert(parseIso8601("2020-13-01T00:00:00Z") == 0);
+    assert(parseIso8601("2020-00-01T00:00:00Z") == 0);
+    assert(parseIso8601("2020-01-32T00:00:00Z") == 0);
+    assert(parseIso8601("2020-01-01T24:00:00Z") == 0);
+    assert(parseIso8601("2020-01-01T00:60:00Z") == 0);
+    assert(parseIso8601("1969-12-31T23:59:59Z") == 0, "pre-epoch");
+    assert(parseIso8601("2020-01-01") == 0, "too short");
+    // Surrounding whitespace is tolerated.
+    assert(parseIso8601("  2020-01-01T00:00:00Z  ") == 1_577_836_800);
+}
+
+unittest
+{
+    assert(parseIsoYear("2020-01-01T00:00:00Z") == 2020);
+    assert(parseIsoYear("1999") == 1999);
+    assert(parseIsoYear("") == 0);
+    assert(parseIsoYear("abc") == 0);
 }

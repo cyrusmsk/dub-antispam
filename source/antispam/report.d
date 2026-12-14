@@ -68,8 +68,17 @@ private void csvField(File f, Str s)
         }
     }
 
+    // Package metadata is untrusted, and the export is opened in a spreadsheet.
+    // A leading `=`, `+`, `-`, `@`, tab, or carriage return makes the cell a
+    // formula, so prefix it with an apostrophe to keep it literal text.
+    bool formula = s.length > 0 &&
+        (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@' ||
+         s[0] == '\t' || s[0] == '\r');
+
     if (quote)
         f.write('"');
+    if (formula)
+        f.write('\'');
     foreach (c; s)
     {
         if (c == '"')
@@ -222,4 +231,61 @@ void writeScoresCsv(string path, const ScoredPackage[] scored)
     }
 
     f.close();
+}
+
+unittest
+{
+    // CSV quoting: an unquoted comma shifts every following column, and an
+    // unescaped double quote corrupts the row.
+    import std.file : readText, remove, tempDir;
+    import std.path : buildPath;
+    import std.algorithm : canFind;
+
+    ScoredPackage sp;
+    sp.facts.name = "pkg,with,commas";
+    sp.facts.owner = `say "hi"`;
+    sp.facts.versionCount = 2;
+    sp.evaluation.risk = 42.5f;
+    sp.evaluation.spam = false;
+    sp.evaluation.reasonCount = 1;
+    sp.evaluation.reasons[0] = "no license declared";
+
+    auto path = buildPath(tempDir(), "dub-antispam-report-test.csv");
+    scope(exit) remove(path);
+
+    writeScoresCsv(path, [sp]);
+    auto text = readText(path);
+
+    assert(text.canFind("name,owner,versions"), "header row is missing");
+    assert(text.canFind(`"pkg,with,commas"`),
+        "a field containing a comma must be quoted");
+    assert(text.canFind(`"say ""hi"""`),
+        "a field containing a double quote must have it doubled");
+    assert(text.canFind("42.50"), "risk column is missing");
+    assert(text.canFind("no license declared"), "reasons column is missing");
+}
+
+unittest
+{
+    // The CSV is opened in a spreadsheet for manual review, and package
+    // metadata is untrusted. A field beginning with a formula trigger must be
+    // defused, or `=HYPERLINK(...)`/`+cmd` executes when the reviewer opens it.
+    import std.file : readText, remove, tempDir;
+    import std.path : buildPath;
+    import std.algorithm : canFind;
+
+    ScoredPackage sp;
+    sp.facts.name = `=HYPERLINK("http://evil.example","click me")`;
+    sp.facts.owner = "+cmd|' /C calc'!A0";
+
+    auto path = buildPath(tempDir(), "dub-antispam-formula-test.csv");
+    scope(exit) remove(path);
+
+    writeScoresCsv(path, [sp]);
+    auto text = readText(path);
+
+    assert(text.canFind(`"'=HYPERLINK(`),
+        "a field starting with = must be prefixed so it is not a formula");
+    assert(text.canFind("'+cmd|"),
+        "a field starting with + must be prefixed so it is not a formula");
 }

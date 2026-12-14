@@ -7,6 +7,8 @@
  */
 module antispam.rules.code;
 
+import antispam.text : clamp01;
+
 struct CodeStats
 {
     bool available;
@@ -15,13 +17,18 @@ struct CodeStats
     uint fileCount;
     uint dFileCount;
     uint testFiles;
+    /// dub.json / dub.sdl files found. Used by `codeRisk`.
     uint buildFiles;
+    /// Collected for reporting only; not used by `codeRisk`.
     uint totalBytes;
+    /// Collected for reporting only; not used by `codeRisk`.
     uint dBytes;
 
+    /// Collected for reporting only; not used by `codeRisk`.
     uint lineCount;
     uint codeLines;
     uint commentLines;
+    /// Collected for reporting only; not used by `codeRisk`.
     uint blankLines;
 
     uint declarationCount;
@@ -29,18 +36,10 @@ struct CodeStats
     uint unittestBlocks;
 
     long firstCommitUnix;
+    /// Collected for reporting only; not used by `codeRisk`. An abandoned
+    /// package is not spam, so recency of the last commit carries no risk.
     long lastCommitUnix;
     long oldestFileAddedUnix;
-}
-
-pure nothrow @nogc @safe
-private float clamp01(float v)
-{
-    if (v < 0.0f)
-        return 0.0f;
-    if (v > 1.0f)
-        return 1.0f;
-    return v;
 }
 
 /**
@@ -102,6 +101,11 @@ float codeRisk(const CodeStats s)
     if (s.testFiles == 0 && s.codeLines >= 300)
         r += 0.03f;
 
+    // A dub package ships a dub.json or dub.sdl. Only its presence counts:
+    // a wrapper request may simply not have reported it.
+    if (s.buildFiles > 0)
+        r -= 0.05f;
+
     return clamp01(r);
 }
 
@@ -130,4 +134,25 @@ unittest
     substantial.commentLines = 160;
     substantial.testFiles = 4;
     assert(codeRisk(substantial) < 0.20f);
+}
+
+unittest
+{
+    // A dub package ships a dub.json or dub.sdl, so its presence is positive
+    // evidence. Its absence must not be penalised: the wrapper-request path
+    // may not have scanned the repository at all, and treating "not reported"
+    // as "missing" is the conflation that made absent code scans look risky.
+    CodeStats withBuild;
+    withBuild.available = true;
+    withBuild.dFileCount = 4;
+    withBuild.codeLines = 400;
+    withBuild.declarationCount = 12;
+    withBuild.importCount = 5;
+    withBuild.buildFiles = 1;
+
+    CodeStats withoutBuild = withBuild;
+    withoutBuild.buildFiles = 0;
+
+    assert(codeRisk(withBuild) < codeRisk(withoutBuild),
+        "a build file must lower the code risk");
 }

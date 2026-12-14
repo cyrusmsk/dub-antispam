@@ -7,6 +7,8 @@
  */
 module antispam.rules.author;
 
+import antispam.text : clamp01;
+
 struct AuthorContext
 {
     /// Stats for the author's other packages (current package excluded).
@@ -17,23 +19,47 @@ struct AuthorContext
     long otherTotalDownloads;
     long otherBestDownloads;
     long otherTotalStars;
+    /// Collected for reporting only. Not used by `scoreAuthor`: an author's
+    /// tenure is already covered by `otherPackageCount`, and a burst of
+    /// packages by `otherRecentPackageCount`.
     uint firstPackageYear;
 }
 
 struct AuthorResult
 {
     float risk;  // 0 = trustworthy, 1 = suspicious
-    float trust; // 1 - risk, kept for readability
 }
 
+enum secondsPerDay = 86400L;
+
+/// A package counts as active when its last version is within this window.
+enum activeWindowDays = 730L;
+
+/**
+ * Whether a package counts as actively maintained.
+ *
+ * Shared by the dump path and the wrapper-request path so that
+ * `otherActivePackageCount` means one thing everywhere. It deliberately does
+ * not consider downloads: a popular but abandoned package is not active, and a
+ * brand-new package with no downloads yet may well be.
+ */
 pure nothrow @nogc @safe
-private float clamp01(float v)
+bool isActivePackage(long lastVersionUnix, long now)
 {
-    if (v < 0.0f)
-        return 0.0f;
-    if (v > 1.0f)
-        return 1.0f;
-    return v;
+    return lastVersionUnix > 0 && now > 0 &&
+        lastVersionUnix >= now - activeWindowDays * secondsPerDay;
+}
+
+/**
+ * A new author is one with no other packages in the registry.
+ *
+ * Single definition, used both to score the author signal and to pick the
+ * weight vector in `scorePackage`.
+ */
+pure nothrow @nogc @safe
+bool isNewAuthor(const AuthorContext ctx)
+{
+    return ctx.otherPackageCount == 0;
 }
 
 /// Score an author context. A missing/zero context is treated as a new author.
@@ -42,15 +68,12 @@ AuthorResult scoreAuthor(const AuthorContext ctx)
 {
     float risk;
 
-    if (ctx.otherPackageCount == 0)
+    if (isNewAuthor(ctx))
     {
         // Most registry authors only publish one package. Being new is a mild
-        // signal; it only becomes strong when combined with other evidence.
-        risk = 0.65f;
-        if (ctx.otherTotalDownloads >= 1000 || ctx.otherTotalStars >= 50)
-            risk = 0.35f;
-        if (ctx.otherTotalDownloads == 0 && ctx.otherTotalStars == 0)
-            risk = 0.75f;
+        // signal; it only becomes strong when combined with other evidence, and
+        // `scorePackage` already lowers the author weight for new authors.
+        risk = 0.35f;
     }
     else
     {
@@ -84,13 +107,25 @@ AuthorResult scoreAuthor(const AuthorContext ctx)
     }
 
     risk = clamp01(risk);
-    return AuthorResult(risk, 1.0f - risk);
+    return AuthorResult(risk);
 }
 
 unittest
 {
+    // A new author is a mild signal, not a suspicious one. `scorePackage` used
+    // to override `scoreAuthor` for new authors, which left this function's
+    // result unreachable in the aggregate path and contradicted its contract.
     AuthorContext newAuthor;
-    assert(scoreAuthor(newAuthor).risk >= 0.70f);
+    assert(isNewAuthor(newAuthor));
+    assert(scoreAuthor(newAuthor).risk == 0.35f);
+
+    // Still a new author when the context reports no other packages, whatever
+    // else the caller filled in.
+    AuthorContext inconsistent;
+    inconsistent.otherTotalStars = 500;
+    inconsistent.otherTotalDownloads = 50_000;
+    assert(isNewAuthor(inconsistent));
+    assert(scoreAuthor(inconsistent).risk == 0.35f);
 
     AuthorContext established;
     established.otherPackageCount = 3;
@@ -98,6 +133,7 @@ unittest
     established.otherTotalDownloads = 50_000;
     established.otherBestDownloads = 40_000;
     established.otherTotalStars = 200;
+    assert(!isNewAuthor(established));
     assert(scoreAuthor(established).risk <= 0.15f);
 
     AuthorContext farm;

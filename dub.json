@@ -1,59 +1,32 @@
 {
 	"name": "dub-antispam",
-	"description": "Antispam functionality for dub registry packages",
+	"description": "Antispam scoring for dub registry package proposals",
 	"license": "MIT",
-	"authors": [
-		"Sergei Giniatulin"
-	],
-	"copyright": "Copyright \u00a9 2026, Sergei Giniatulin",
+	"authors": ["Sergei Giniatulin"],
+	"copyright": "Copyright © 2026, Sergei Giniatulin",
 	"targetType": "library",
-	"sourcePaths": [
-		"source",
-		"tests"
-	],
+	"sourcePaths": ["source", "tests"],
 	"configurations": [
 		{
 			"name": "library",
 			"targetType": "library"
 		},
 		{
-			"name": "score-dump",
-			"targetType": "executable",
-			"mainSourceFile": "examples/score_dump.d",
-			"sourcePaths": [
-				"source"
-			]
+			"name": "native",
+			"targetType": "library",
+			"excludedSourceFiles": ["source/antispam/wasm.d"]
 		},
 		{
-			"name": "score-one",
+			"name": "local",
 			"targetType": "executable",
-			"mainSourceFile": "examples/score_one.d",
-			"sourcePaths": [
-				"source"
-			]
-		},
-		{
-			"name": "score-repo",
-			"targetType": "executable",
-			"mainSourceFile": "examples/score_repo.d",
-			"sourcePaths": [
-				"source"
-			]
-		},
-		{
-			"name": "score-examples",
-			"targetType": "executable",
-			"mainSourceFile": "examples/score_examples.d",
-			"sourcePaths": [
-				"source"
-			]
-		},
-		{
-			"name": "score-latest30",
-			"targetType": "executable",
-			"mainSourceFile": "examples/score_latest30.d",
-			"sourcePaths": [
-				"source"
+			"targetName": "antispam-local",
+			"mainSourceFile": "source/antispam/main.d",
+			"sourcePaths": ["source"],
+			"excludedSourceFiles": [
+				"source/antispam/wasm.d",
+				"source/antispam/dump.d",
+				"source/antispam/repo.d",
+				"source/antispam/report.d"
 			]
 		}
 	]

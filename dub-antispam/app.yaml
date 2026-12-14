@@ -1,0 +1,7 @@
+# Wasmer Edge app configuration for dub-antispam — see README.md in this folder.
+# TODO: replace "your-wasmer-username" with your Wasmer username
+# (create one at https://wasmer.io/signup, then run `wasmer login`).
+kind: wasmer.io/App.v0
+owner: your-wasmer-username
+name: dub-antispam
+package: your-wasmer-username/dub-antispam

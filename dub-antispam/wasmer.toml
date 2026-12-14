@@ -1,0 +1,26 @@
+# Wasmer package manifest for dub-antispam.
+# TODO: replace "your-wasmer-username" with your Wasmer username so the
+# package name matches app.yaml. Bump `version` on every publish.
+[package]
+name = "your-wasmer-username/dub-antispam"
+version = "0.1.0"
+description = "Anti-spam scoring for dub registry package proposals: JSON request on stdin, JSON response on stdout (WCGI)."
+license = "MIT"
+readme = "./README.md"
+entrypoint = "antispam"
+
+[[module]]
+name = "antispam"
+source = "./antispam-local.wasm"
+abi = "wasi"
+
+# WCGI runner: Wasmer Edge starts a fresh instance per request, passes the
+# HTTP request body on stdin (plus CGI env vars) and reads the CGI response
+# (Status/Content-Type headers + JSON body) from stdout. See README.md.
+[[command]]
+name = "antispam"
+module = "antispam"
+runner = "https://webc.org/runner/wcgi"
+
+[command.annotations.wcgi]
+dialect = "rfc-3875"

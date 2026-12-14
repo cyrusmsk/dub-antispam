@@ -403,25 +403,6 @@ size_t arrayLength(Str array)
     return n;
 }
 
-/// Get a single array element by index. Intended for small arrays.
-pure nothrow @nogc @safe
-bool arrayAt(Str array, size_t index, out JsonSpan value)
-{
-    value = JsonSpan.init;
-    auto cursor = ArrayCursor(array);
-    JsonSpan item;
-    size_t i = 0;
-    while (cursor.next(item))
-    {
-        if (i == index)
-        {
-            value = item;
-            return true;
-        }
-        ++i;
-    }
-    return false;
-}
 
 /// Convenience: find a field and require it to be a string.
 pure nothrow @nogc @safe
@@ -447,14 +428,88 @@ bool findLong(Str object, Str key, out long value)
     return true;
 }
 
-/// Convenience: find a boolean field.
-pure nothrow @nogc @safe
-bool findBool(Str object, Str key, out bool value)
+unittest
 {
+    // Trailing garbage after a complete value must be rejected, not ignored.
+    JsonSpan root;
+    assert(parseRoot(`{"a":1}`, root));
+    assert(!parseRoot(`{"a":1} trailing`, root));
+    assert(!parseRoot(``, root));
+    assert(!parseRoot(`{`, root));
+}
+
+unittest
+{
+    // An escaped quote must not terminate a string value: the scanner has to
+    // keep walking to the real closing quote or every following field is lost.
+    enum json = `{"a":"he said \"hi\"","b":2}`;
+    JsonSpan root;
+    assert(parseRoot(json, root));
+
+    Str value;
+    assert(findString(root.raw, "a", value));
+    assert(value == `he said \"hi\"`);
+
+    long b;
+    assert(findLong(root.raw, "b", b));
+    assert(b == 2);
+}
+
+unittest
+{
+    // A key inside a nested object must not be matched by a top-level lookup.
+    enum json = `{"outer":{"key":1},"key":2}`;
+    JsonSpan root;
+    assert(parseRoot(json, root));
+
+    long value;
+    assert(findLong(root.raw, "key", value));
+    assert(value == 2, "findField matched a key inside a nested object");
+}
+
+unittest
+{
+    // Empty containers iterate zero times instead of failing.
+    auto emptyObject = ObjectCursor(`{}`);
+    Str key;
+    JsonSpan value;
+    assert(!emptyObject.next(key, value));
+    assert(!emptyObject.failed());
+
+    auto emptyArray = ArrayCursor(`[]`);
+    JsonSpan item;
+    assert(!emptyArray.next(item));
+    assert(!emptyArray.failed());
+
+    assert(arrayLength(`[]`) == 0);
+    assert(arrayLength(`[1,2,3]`) == 3);
+}
+
+unittest
+{
+    // A string value keeps its escapes, and quotes are stripped.
     JsonSpan span;
-    value = false;
-    if (!findField(object, key, span))
-        return false;
-    value = ieq(trim(span.raw), "true");
-    return true;
+    assert(parseRoot(`"a\nb"`, span));
+    assert(span.isString);
+    assert(span.stringValue() == `a\nb`);
+
+    // Numbers round-trip through the convenience accessors.
+    long n;
+    assert(findLong(`{"n":-42}`, "n", n));
+    assert(n == -42);
+
+}
+
+unittest
+{
+    // Nesting beyond the depth limit must fail cleanly rather than recurse
+    // without bound.
+    string deep = "";
+    foreach (i; 0 .. maxDepth + 8)
+        deep ~= "[";
+    foreach (i; 0 .. maxDepth + 8)
+        deep ~= "]";
+
+    JsonSpan root;
+    assert(!parseRoot(deep, root), "excessive nesting must be rejected");
 }

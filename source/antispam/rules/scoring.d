@@ -8,7 +8,7 @@
  */
 module antispam.rules.scoring;
 
-import antispam.rules.author : AuthorContext, scoreAuthor;
+import antispam.rules.author : AuthorContext, isNewAuthor, scoreAuthor;
 import antispam.rules.code : CodeStats, codeRisk;
 import antispam.rules.dependencies : DepStats;
 import antispam.rules.package_info : PackageFacts;
@@ -58,26 +58,6 @@ struct Evaluation
 }
 
 pure nothrow @nogc @safe
-private float clamp01(float v)
-{
-    if (v < 0.0f)
-        return 0.0f;
-    if (v > 1.0f)
-        return 1.0f;
-    return v;
-}
-
-pure nothrow @nogc @safe
-private float clamp100(float v)
-{
-    if (v < 0.0f)
-        return 0.0f;
-    if (v > 100.0f)
-        return 100.0f;
-    return v;
-}
-
-pure nothrow @nogc @safe
 private float maxf(float a, float b)
 {
     return a > b ? a : b;
@@ -102,7 +82,7 @@ private void addReason(ref Evaluation e, Str reason)
 }
 
 pure nothrow @nogc @safe
-private float metadataRisk(const PackageFacts* f)
+private float metadataRisk(const PackageFacts* f, size_t descSpamHits)
 {
     float r = 0.50f;
 
@@ -146,7 +126,7 @@ private float metadataRisk(const PackageFacts* f)
 
     if (f.hasDescription)
     {
-        if (countSpamTerms(f.description) > 0)
+        if (descSpamHits > 0)
             r += 0.30f;
         if (isHttpUrl(trim(f.description)))
             r += 0.20f;
@@ -281,13 +261,13 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
 {
     Evaluation e;
 
-    bool isNewAuthor = author.otherPackageCount == 0 &&
-        author.otherTotalDownloads == 0;
+    bool newAuthor = isNewAuthor(author);
     float authorRisk = scoreAuthor(author).risk;
-    if (isNewAuthor)
-        authorRisk = 0.35f; // being new is not suspicious by itself
 
-    float meta = metadataRisk(f);
+    // Description spam hits feed the metadata signal and two hard rules
+    // below; count once (0 when there is no description).
+    size_t descSpamHits = f.hasDescription ? countSpamTerms(f.description) : 0;
+    float meta = metadataRisk(f, descSpamHits);
     float readmeScore = readmeRisk(f, readme);
     float depsScore = deps.risk;
     float proj = projectRisk(f, readme);
@@ -300,7 +280,7 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
     e.signals = SignalScores(authorRisk, meta, readmeScore, depsScore, proj,
         timing, codeScore, timingAvailable, codeAvailable);
 
-    float[7] w = isNewAuthor ? config.newAuthorWeights : config.knownAuthorWeights;
+    float[7] w = newAuthor ? config.newAuthorWeights : config.knownAuthorWeights;
     float weighted = authorRisk * w[0] + meta * w[1] +
         readmeScore * w[2] + depsScore * w[3] + proj * w[4];
     float weightSum = w[0] + w[1] + w[2] + w[3] + w[4];
@@ -309,10 +289,15 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
         weighted += timing * w[5];
         weightSum += w[5];
     }
-    // Always include code. Missing analysis is risky.
-    weighted += codeScore * w[6];
-    weightSum += w[6];
-    if (!codeAvailable)
+    // Code is treated like timing: an absent scan is missing data, not evidence
+    // of badness, so it is left out and the remaining weights renormalize.
+    // `signals.code` still reports the "not analyzed" value for the review pass.
+    if (codeAvailable)
+    {
+        weighted += codeScore * w[6];
+        weightSum += w[6];
+    }
+    else
         addReason(e, "repository code was not analyzed");
 
     float risk = weightSum > 0 ? (weighted / weightSum) * 100.0f : 50.0f;
@@ -336,49 +321,70 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
     }
 
     // Explicit spam rules. These are intentionally few and reviewable.
-    if (isNewAuthor && readmeScore >= 0.70f &&
+    // `hardRuleFired` records that one of them decided, so the final trust
+    // cap below cannot undo it: the cap is exactly the "real spam can fake
+    // downloads" case the readme evidence is meant to survive.
+    bool hardRuleFired = false;
+    if (newAuthor && readmeScore >= 0.70f &&
         (readme.suspiciousLinks > 0 || readme.spamKeywordHits > 0 ||
          readme.externalLinks > 0))
     {
         risk = maxf(risk, 80.0f);
         addReason(e, "new author combined with a link-heavy readme");
+        hardRuleFired = true;
     }
     if (readme.suspiciousLinks >= 2 && readme.codeHints == 0)
     {
         risk = maxf(risk, 75.0f);
         addReason(e, "multiple suspicious links and no D code signals");
+        hardRuleFired = true;
     }
     if (readme.spamKeywordHits >= 2)
     {
         risk = maxf(risk, 70.0f);
         addReason(e, "readme contains multiple spam keywords");
+        hardRuleFired = true;
     }
     if (readme.shortenerLinks > 0 && readme.codeHints == 0)
     {
         risk = maxf(risk, 70.0f);
         addReason(e, "readme contains URL shortener links");
+        hardRuleFired = true;
     }
     if (readme.externalLinks >= 20 && readme.codeHints <= 1 &&
         f.depTotal == 0)
     {
         risk = maxf(risk, 72.0f);
         addReason(e, "link-heavy readme with no dependencies or D code");
+        hardRuleFired = true;
     }
-    if (f.hasDescription && countSpamTerms(f.description) > 0)
+    if (descSpamHits >= 2)
     {
         risk = maxf(risk, 70.0f);
-        addReason(e, "package description contains spam keywords");
+        addReason(e, "package description contains several spam keywords");
+        hardRuleFired = true;
     }
     // The registry's metadata link and the readme often point at the same
     // marketing/landing page in low-effort spam packages. Requiring no
     // dependencies, no code, and almost no downloads avoids flagging normal
     // libraries that simply mention their own homepage.
+    // Both homepage rules below scan the readme for the homepage URL. The
+    // scan is O(readme), so run it once, and only when the cheap guards of
+    // either rule pass.
+    bool homepageInReadme = f.hasHomepage && f.depTotal == 0 &&
+        ((f.downloadsTotal <= 10 && readme.codeHints == 0 &&
+          readme.externalLinks >= 3) ||
+         (author.otherPackageCount == 0 && author.otherTotalDownloads == 0 &&
+          f.downloadsTotal <= 20 && f.versionCount <= 5 && f.hasRepository &&
+          f.repoProject.length > 0)) &&
+        countOccurrencesI(f.readme, trim(f.homepage)) > 0;
     if (f.hasHomepage && f.depTotal == 0 && f.downloadsTotal <= 10 &&
         readme.codeHints == 0 && readme.externalLinks >= 3 &&
-        countOccurrencesI(f.readme, trim(f.homepage)) > 0)
+        homepageInReadme)
     {
         risk = maxf(risk, 70.0f);
         addReason(e, "metadata homepage is repeated in a link-only readme");
+        hardRuleFired = true;
     }
 
     // Unknown-author, no-traction package promoting an external product/homepage
@@ -388,11 +394,12 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
         f.hasHomepage && f.hasRepository && f.repoProject.length > 0)
     {
         bool pointsAtRepo = containsI(f.homepage, f.repoProject);
-        bool homepageMentioned = countOccurrencesI(f.readme, trim(f.homepage)) > 0;
-        if (!pointsAtRepo && homepageMentioned)
+        if (!pointsAtRepo && homepageInReadme)
         {
             risk = maxf(risk, 70.0f);
-            addReason(e, "unknown author promotes an external homepage instead of the repository");
+            addReason(e,
+                "unknown author promotes an external homepage instead of the repository");
+            hardRuleFired = true;
         }
     }
     if (readme.linkCount >= 20 && readme.externalLinks >= 8 &&
@@ -400,17 +407,20 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
     {
         risk = maxf(risk, 65.0f);
         addReason(e, "many external links but no code examples in the readme");
+        hardRuleFired = true;
     }
     if (codeAvailable && repo.code.dFileCount == 0)
     {
         risk = maxf(risk, 80.0f);
         addReason(e, "repository contains no D source files");
+        hardRuleFired = true;
     }
     else if (codeAvailable && repo.code.codeLines < 20 &&
         f.downloadsTotal <= 10)
     {
         risk = maxf(risk, 70.0f);
         addReason(e, "repository has almost no D source code");
+        hardRuleFired = true;
     }
     else if (codeAvailable && author.otherPackageCount == 0 &&
         author.otherTotalDownloads == 0 &&
@@ -422,6 +432,7 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
         // creation, almost no code, no traction. Common spam/SEO pattern.
         risk = maxf(risk, 72.0f);
         addReason(e, "fresh unknown-author package with very little D code");
+        hardRuleFired = true;
     }
 
     // Recency rules. These are skipped when the caller does not supply a
@@ -439,12 +450,14 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
         {
             risk = maxf(risk, 72.0f);
             addReason(e, "new, undocumented package with no downloads");
+            hardRuleFired = true;
         }
         if (ageDays <= 180 && f.downloadsTotal <= 10 &&
             readme.codeHints == 0 && readme.externalLinks >= 5)
         {
             risk = maxf(risk, 70.0f);
             addReason(e, "new package whose readme is mostly external links");
+            hardRuleFired = true;
         }
     }
 
@@ -452,22 +465,26 @@ Evaluation scorePackage(const PackageFacts* f, const AuthorContext author,
     // evidence is allowed to keep the higher risk.
     bool clearSpam = readme.spamKeywordHits >= 2 ||
         readme.shortenerLinks > 0 || readme.suspiciousLinks >= 2 ||
-        (f.hasDescription && countSpamTerms(f.description) > 0);
+        descSpamHits >= 2;
+    // A large codebase only counts as trust when the readme corroborates it. A
+    // repository full of D next to a readme that shows no D at all is the
+    // signature of padded code in a link-farm package, and must not be able to
+    // override the hard spam rules above.
     bool strongCode = codeAvailable && repo.code.codeLines >= 500 &&
-        repo.code.declarationCount >= 15;
+        repo.code.declarationCount >= 15 && readme.codeHints > 0;
     bool strongTrust = f.downloadsMonthly >= 1000 ||
         (author.otherTotalDownloads >= 10000 &&
          author.otherActivePackageCount > 0) ||
         (f.stars >= 100 && author.otherPackageCount > 0) ||
         strongCode;
-    if (strongTrust && !clearSpam)
+    if (strongTrust && !clearSpam && !hardRuleFired)
     {
         risk = minf(risk, 45.0f);
         addReason(e, "strong uptake or author trust lowers the final risk");
     }
 
     // Explanations for the review pass.
-    if (isNewAuthor)
+    if (newAuthor)
         addReason(e, "new author (no previous packages)");
     else if (author.otherPackageCount >= 5 &&
         author.otherZeroDownloadPackages * 2 >= author.otherPackageCount)
@@ -627,6 +644,276 @@ unittest
 
 unittest
 {
+    // One broad spam term in a description must not floor the risk or disable
+    // the trust cap: "casino game engine" and "pharmacy inventory system" are
+    // ordinary packages. The readme rule already requires two hits, so the
+    // description rule must not be stricter.
+    PackageFacts f;
+    f.name = "casino-engine";
+    f.description = "A casino game engine for D";
+    f.hasDescription = true;
+    f.license = "MIT";
+    f.hasLicense = true;
+    f.hasAuthors = true;
+    f.hasHomepage = true;
+    f.homepage = "https://github.com/me/casino-engine";
+    f.hasRepository = true;
+    f.repoOwner = "me";
+    f.repoProject = "casino-engine";
+    f.versionCount = 5;
+    f.downloadsTotal = 20_000;
+    f.downloadsMonthly = 5_000;
+    f.depCount = 1;
+    f.depTotal = 1;
+    f.readme = "```d\nimport std.stdio;\nvoid main() {}\n```";
+
+    AuthorContext known;
+    known.otherPackageCount = 2;
+    known.otherActivePackageCount = 1;
+    known.otherTotalDownloads = 20_000;
+
+    DepStats deps;
+    deps.risk = 0.20f;
+    deps.count = 1;
+    deps.knownCount = 1;
+    deps.popularCount = 1;
+
+    ReadmeStats readme;
+    readme.codeHints = 5;
+    readme.codeFences = 1;
+    readme.wordCount = 40;
+
+    RepoContext repo;
+    repo.code.available = true;
+    repo.code.dFileCount = 8;
+    repo.code.codeLines = 1200;
+    repo.code.declarationCount = 30;
+    repo.code.importCount = 10;
+    repo.code.unittestBlocks = 5;
+
+    ScoringConfig cfg;
+    auto one = scorePackage(&f, known, deps, readme, repo, cfg);
+    assert(!one.spam,
+        "a single spam term in a description must not flag a package");
+    assert(one.risk < 60.0f);
+
+    // Two distinct terms in the description still floor the risk.
+    PackageFacts two = f;
+    two.description = "Best casino and cheap price, buy now";
+    auto floored = scorePackage(&two, known, deps, readme, repo, cfg);
+    assert(floored.risk >= 70.0f,
+        "two spam terms in a description must floor the risk");
+}
+
+unittest
+{
+    // Code padding must not defeat the hard spam rules. A link-farm package
+    // whose repository carries just enough D to trip `strongCode` used to be
+    // capped at 45 and reported as not spam, while its own reasons listed three
+    // hard spam rules that had fired.
+    PackageFacts f;
+    f.name = "seo-booster";
+    f.description = "Boost your ranking";
+    f.hasDescription = true;
+    f.license = "MIT";
+    f.hasLicense = true;
+    f.hasAuthors = true;
+    f.homepage = "https://seo.example.com";
+    f.hasHomepage = true;
+    f.hasRepository = true;
+    f.repoOwner = "x";
+    f.repoProject = "seo-booster";
+    f.versionCount = 1;
+    f.readme = "https://seo.example.com https://a.example.com " ~
+        "https://b.example.com https://c.example.com https://d.example.com";
+
+    AuthorContext newAuthor;
+    DepStats deps;
+    deps.risk = 0.55f;
+
+    ReadmeStats readme;
+    readme.linkCount = 5;
+    readme.externalLinks = 5;
+    readme.codeHints = 0;
+    readme.wordCount = 5;
+    readme.linkDensity = 45.0f;
+
+    RepoContext repo;
+    repo.code.available = true;
+    repo.code.dFileCount = 3;
+    repo.code.codeLines = 600;
+    repo.code.declarationCount = 20;
+    repo.code.importCount = 5;
+    repo.code.unittestBlocks = 0;
+    repo.code.testFiles = 0;
+
+    ScoringConfig cfg;
+    auto padded = scorePackage(&f, newAuthor, deps, readme, repo, cfg);
+    assert(padded.spam,
+        "padded code must not override the hard spam rules");
+    assert(padded.risk >= 70.0f,
+        "padded code must not cap the risk below the hard spam floor");
+
+    // A genuine library whose readme actually shows D code keeps its cap.
+    PackageFacts genuine = f;
+    genuine.name = "real-lib";
+    genuine.description = "A useful library for doing useful things.";
+    genuine.homepage = "https://github.com/me/real-lib";
+    genuine.repoOwner = "me";
+    genuine.repoProject = "real-lib";
+    genuine.versionCount = 10;
+    genuine.downloadsMonthly = 2_000;
+    genuine.readme = "```d\nimport reallib;\nvoid main() {}\n```";
+
+    ReadmeStats realReadme;
+    realReadme.codeHints = 6;
+    realReadme.codeFences = 1;
+    realReadme.wordCount = 60;
+
+    AuthorContext known;
+    known.otherPackageCount = 3;
+    known.otherActivePackageCount = 2;
+    known.otherTotalDownloads = 50_000;
+
+    auto good = scorePackage(&genuine, known, deps, realReadme, repo, cfg);
+    assert(!good.spam, "a real library must not be flagged");
+    assert(good.risk <= 45.0f,
+        "a real library with substantial code keeps its trust cap");
+}
+
+unittest
+{
+    // A hard spam rule that has fired must not be undone by the final trust
+    // cap. The cap is exactly what "real spam can fake downloads" warns about,
+    // and it used to override the hard rules for any package with enough
+    // downloads or stars — leaving a reason list that said both "this is spam"
+    // and "trust lowers the risk".
+    PackageFacts f;
+    f.name = "empty-repo";
+    f.hasDescription = true;
+    f.description = "A useful library for doing useful things.";
+    f.hasLicense = true;
+    f.license = "MIT";
+    f.hasAuthors = true;
+    f.hasRepository = true;
+    f.repoOwner = "me";
+    f.repoProject = "empty-repo";
+    f.versionCount = 5;
+    f.downloadsTotal = 50_000;
+    f.downloadsMonthly = 5_000;
+    f.readme = "A useful library.\n\nUsage: import emptyrepo;\n";
+
+    AuthorContext known;
+    known.otherPackageCount = 2;
+    known.otherActivePackageCount = 1;
+    known.otherTotalDownloads = 50_000;
+
+    DepStats deps;
+    deps.risk = 0.20f;
+    deps.count = 1;
+    deps.knownCount = 1;
+
+    ReadmeStats readme;
+    readme.codeHints = 3;
+    readme.wordCount = 30;
+
+    RepoContext repo;
+    repo.code.available = true;
+    repo.code.dFileCount = 0; // no D sources at all
+
+    ScoringConfig cfg;
+    auto e = scorePackage(&f, known, deps, readme, repo, cfg);
+    assert(e.risk >= 80.0f,
+        "a hard rule that fired must not be undone by the trust cap");
+}
+
+unittest
+{
+    // Code that was never analyzed is missing data, not evidence of badness.
+    // It must be left out of the weighted average exactly like the timing
+    // signal, instead of contributing a 0.80 risk at a large weight. That
+    // conflation swung a clean proposal's score by ~28 points depending on
+    // whether the caller happened to supply a scan.
+    PackageFacts f;
+    f.name = "my-lib";
+    f.license = "MIT";
+    f.hasLicense = true;
+    f.hasAuthors = true;
+    f.hasDescription = true;
+    f.description = "A small D library for parsing things";
+    f.hasHomepage = true;
+    f.homepage = "https://github.com/me/my-lib";
+    f.hasRepository = true;
+    f.repoOwner = "me";
+    f.repoProject = "my-lib";
+    f.versionCount = 1;
+    f.depCount = 1;
+    f.depTotal = 1;
+    f.readme = "# my-lib\n\nUsage:\n```d\nimport mylib;\nvoid main(){}\n```\n";
+
+    AuthorContext newAuthor;
+    DepStats deps;
+    deps.risk = 0.20f;
+    deps.count = 1;
+    deps.knownCount = 1;
+    deps.popularCount = 1;
+
+    ReadmeStats readme;
+    readme.codeHints = 6;
+    readme.codeFences = 1;
+    readme.wordCount = 20;
+
+    RepoContext withCode;
+    withCode.code.available = true;
+    withCode.code.dFileCount = 4;
+    withCode.code.codeLines = 350;
+    withCode.code.declarationCount = 12;
+    withCode.code.importCount = 6;
+    withCode.code.unittestBlocks = 4;
+    withCode.code.testFiles = 1;
+
+    ScoringConfig cfg;
+    auto analyzed = scorePackage(&f, newAuthor, deps, readme, withCode, cfg);
+    auto notAnalyzed = scorePackage(&f, newAuthor, deps, readme,
+        RepoContext.init, cfg);
+
+    assert(!notAnalyzed.signals.codeAvailable);
+    // The reported signal still says "not analyzed" for the review pass.
+    assert(notAnalyzed.signals.code >= 0.75f);
+    assert(notAnalyzed.risk - analyzed.risk < 15.0f,
+        "missing code analysis must not swing the risk by tens of points");
+}
+
+unittest
+{
+    // The author signal reported by scorePackage must be scoreAuthor's own
+    // result. It used to be overridden for new authors, so the two disagreed
+    // about how risky a brand-new author is.
+    PackageFacts f;
+    f.name = "pkg";
+    f.hasLicense = true;
+    f.hasDescription = true;
+    f.description = "A useful library for doing useful things.";
+    f.hasAuthors = true;
+    f.hasRepository = true;
+    f.versionCount = 2;
+    f.readme = "```d\nimport std;\n``` usage example";
+
+    AuthorContext newAuthor;
+    DepStats deps;
+    deps.risk = 0.2f;
+    ReadmeStats readme;
+    readme.codeHints = 3;
+    readme.codeFences = 1;
+
+    ScoringConfig cfg;
+    auto e = scorePackage(&f, newAuthor, deps, readme, RepoContext.init, cfg);
+    assert(e.signals.author == scoreAuthor(newAuthor).risk);
+    assert(e.signals.author == 0.35f);
+}
+
+unittest
+{
     // Missing code analysis must increase risk significantly.
     PackageFacts f;
     f.name = "pkg";
@@ -667,5 +954,7 @@ unittest
     withCode.code.unittestBlocks = 5;
     auto hasCode = scorePackage(&f, known, deps, readme, withCode, cfg);
     assert(hasCode.signals.codeAvailable);
-    assert(hasCode.risk + 15.0f < noCode.risk);
+    // A real code scan still lowers the risk, but only modestly: an absent scan
+    // is missing data and no longer contributes a 0.80 risk to the average.
+    assert(hasCode.risk < noCode.risk);
 }

@@ -8,6 +8,39 @@ module antispam.text;
 
 alias Str = const(char)[];
 
+/**
+ * Clamp to [0, 1].
+ *
+ * NaN maps to 0.5 ("unknown"). D's `float.init` is NaN, so an uninitialized
+ * float field would otherwise propagate into `risk`; `NaN >= threshold` is
+ * false, which would silently score a package as "not spam". Relies on IEEE
+ * comparison semantics, which the build does not relax (`-fast-math` is off).
+ */
+pure nothrow @nogc @safe
+float clamp01(float v)
+{
+    if (v != v)
+        return 0.5f;
+    if (v < 0.0f)
+        return 0.0f;
+    if (v > 1.0f)
+        return 1.0f;
+    return v;
+}
+
+/// Clamp to [0, 100]. NaN maps to 50.0 for the same reason as `clamp01`.
+pure nothrow @nogc @safe
+float clamp100(float v)
+{
+    if (v != v)
+        return 50.0f;
+    if (v < 0.0f)
+        return 0.0f;
+    if (v > 100.0f)
+        return 100.0f;
+    return v;
+}
+
 pure nothrow @nogc @safe
 bool isJsonWs(char c)
 {
@@ -100,19 +133,25 @@ bool contains(Str haystack, Str needle)
         return true;
     if (haystack.length < needle.length)
         return false;
-    foreach (i; 0 .. haystack.length - needle.length + 1)
+    immutable last = haystack.length - needle.length;
+    size_t i = 0;
+    while (i <= last)
     {
-        bool ok = true;
-        foreach (j; 0 .. needle.length)
+        if (haystack[i] == needle[0])
         {
-            if (haystack[i + j] != needle[j])
+            bool ok = true;
+            foreach (j; 1 .. needle.length)
             {
-                ok = false;
-                break;
+                if (haystack[i + j] != needle[j])
+                {
+                    ok = false;
+                    break;
+                }
             }
+            if (ok)
+                return true;
         }
-        if (ok)
-            return true;
+        ++i;
     }
     return false;
 }
@@ -124,19 +163,26 @@ bool containsI(Str haystack, Str needle)
         return true;
     if (haystack.length < needle.length)
         return false;
-    foreach (i; 0 .. haystack.length - needle.length + 1)
+    immutable last = haystack.length - needle.length;
+    immutable first = toLowerAscii(needle[0]);
+    size_t i = 0;
+    while (i <= last)
     {
-        bool ok = true;
-        foreach (j; 0 .. needle.length)
+        if (toLowerAscii(haystack[i]) == first)
         {
-            if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j]))
+            bool ok = true;
+            foreach (j; 1 .. needle.length)
             {
-                ok = false;
-                break;
+                if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j]))
+                {
+                    ok = false;
+                    break;
+                }
             }
+            if (ok)
+                return true;
         }
-        if (ok)
-            return true;
+        ++i;
     }
     return false;
 }
@@ -146,17 +192,21 @@ size_t countOccurrences(Str haystack, Str needle)
 {
     if (needle.length == 0 || haystack.length < needle.length)
         return 0;
+    immutable last = haystack.length - needle.length;
     size_t n = 0;
     size_t i = 0;
-    while (i + needle.length <= haystack.length)
+    while (i <= last)
     {
-        bool ok = true;
-        foreach (j; 0 .. needle.length)
+        bool ok = haystack[i] == needle[0];
+        if (ok)
         {
-            if (haystack[i + j] != needle[j])
+            foreach (j; 1 .. needle.length)
             {
-                ok = false;
-                break;
+                if (haystack[i + j] != needle[j])
+                {
+                    ok = false;
+                    break;
+                }
             }
         }
         if (ok)
@@ -175,17 +225,22 @@ size_t countOccurrencesI(Str haystack, Str needle)
 {
     if (needle.length == 0 || haystack.length < needle.length)
         return 0;
+    immutable last = haystack.length - needle.length;
+    immutable first = toLowerAscii(needle[0]);
     size_t n = 0;
     size_t i = 0;
-    while (i + needle.length <= haystack.length)
+    while (i <= last)
     {
-        bool ok = true;
-        foreach (j; 0 .. needle.length)
+        bool ok = toLowerAscii(haystack[i]) == first;
+        if (ok)
         {
-            if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j]))
+            foreach (j; 1 .. needle.length)
             {
-                ok = false;
-                break;
+                if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j]))
+                {
+                    ok = false;
+                    break;
+                }
             }
         }
         if (ok)
@@ -199,26 +254,6 @@ size_t countOccurrencesI(Str haystack, Str needle)
     return n;
 }
 
-pure nothrow @nogc @safe
-size_t countWords(Str s)
-{
-    size_t n = 0;
-    bool inWord = false;
-    foreach (c; s)
-    {
-        if (isWordChar(c))
-        {
-            if (!inWord)
-            {
-                ++n;
-                inWord = true;
-            }
-        }
-        else
-            inWord = false;
-    }
-    return n;
-}
 
 pure nothrow @nogc @safe
 long parseLong(Str s)
@@ -275,14 +310,163 @@ static immutable string[] spamTerms = [
     "hire us",
 ];
 
+private pure nothrow @nogc @safe
+bool spamTermAt(Str s, size_t i, Str term)
+{
+    if (!startsWithI(s[i .. $], term))
+        return false;
+    immutable end = i + term.length;
+    return end >= s.length || !isWordChar(s[end]);
+}
+
+/// Bitmask of spam terms (`spamTerms` indices) matching at `s[i]`.
+/// The caller guarantees a word boundary before `i`; the trailing boundary
+/// is checked here. Dispatch is by first letter so a scan costs one switch
+/// per word start instead of one full pass per term.
+pure nothrow @nogc @safe
+uint spamTermMaskAt(Str s, size_t i)
+{
+    uint mask = 0;
+    switch (toLowerAscii(s[i]))
+    {
+    case 'a':
+        if (spamTermAt(s, i, spamTerms[6])) mask |= 1u << 6;
+        break;
+    case 'b':
+        if (spamTermAt(s, i, spamTerms[1])) mask |= 1u << 1;
+        if (spamTermAt(s, i, spamTerms[8])) mask |= 1u << 8;
+        if (spamTermAt(s, i, spamTerms[15])) mask |= 1u << 15;
+        if (spamTermAt(s, i, spamTerms[17])) mask |= 1u << 17;
+        break;
+    case 'c':
+        if (spamTermAt(s, i, spamTerms[0])) mask |= 1u << 0;
+        if (spamTermAt(s, i, spamTerms[16])) mask |= 1u << 16;
+        if (spamTermAt(s, i, spamTerms[20])) mask |= 1u << 20;
+        break;
+    case 'd':
+        if (spamTermAt(s, i, spamTerms[5])) mask |= 1u << 5;
+        break;
+    case 'e':
+        if (spamTermAt(s, i, spamTerms[4])) mask |= 1u << 4;
+        if (spamTermAt(s, i, spamTerms[10])) mask |= 1u << 10;
+        break;
+    case 'f':
+        if (spamTermAt(s, i, spamTerms[14])) mask |= 1u << 14;
+        break;
+    case 'g':
+        if (spamTermAt(s, i, spamTerms[2])) mask |= 1u << 2;
+        break;
+    case 'h':
+        if (spamTermAt(s, i, spamTerms[21])) mask |= 1u << 21;
+        break;
+    case 'm':
+        if (spamTermAt(s, i, spamTerms[9])) mask |= 1u << 9;
+        break;
+    case 'o':
+        if (spamTermAt(s, i, spamTerms[3])) mask |= 1u << 3;
+        break;
+    case 'p':
+        if (spamTermAt(s, i, spamTerms[11])) mask |= 1u << 11;
+        if (spamTermAt(s, i, spamTerms[13])) mask |= 1u << 13;
+        break;
+    case 's':
+        if (spamTermAt(s, i, spamTerms[7])) mask |= 1u << 7;
+        break;
+    case 't':
+        if (spamTermAt(s, i, spamTerms[18])) mask |= 1u << 18;
+        break;
+    case 'v':
+        if (spamTermAt(s, i, spamTerms[12])) mask |= 1u << 12;
+        break;
+    case 'w':
+        if (spamTermAt(s, i, spamTerms[19])) mask |= 1u << 19;
+        break;
+    default:
+        break;
+    }
+    return mask;
+}
+
+/// Number of distinct spam terms in a match mask. A term that is a whole
+/// word inside a longer matched term does not count separately: "online
+/// casino" contains "casino", and one phrase must not read as two keywords.
+pure nothrow @nogc @safe
+size_t spamHitCount(uint mask)
+{
+    uint kept = mask;
+    foreach (idx; 0 .. spamTerms.length)
+    {
+        if (!(mask & (1u << idx)))
+            continue;
+        foreach (other; 0 .. spamTerms.length)
+        {
+            if (idx == other || !(mask & (1u << other)))
+                continue;
+            Str big = spamTerms[other];
+            Str small = spamTerms[idx];
+            if (big.length <= small.length)
+                continue;
+            foreach (p; 0 .. big.length - small.length + 1)
+            {
+                if (p > 0 && isWordChar(big[p - 1]))
+                    continue;
+                if (big[p .. p + small.length] != small)
+                    continue;
+                immutable end = p + small.length;
+                if (end < big.length && isWordChar(big[end]))
+                    continue;
+                kept &= ~(1u << idx);
+                break;
+            }
+        }
+    }
+    size_t n = 0;
+    while (kept != 0)
+    {
+        n += kept & 1u;
+        kept >>= 1;
+    }
+    return n;
+}
+
 pure nothrow @nogc @safe
 size_t countSpamTerms(Str s)
 {
-    size_t n = 0;
-    foreach (term; spamTerms)
-        if (containsI(s, term))
-            ++n;
-    return n;
+    uint mask = 0;
+    foreach (i; 0 .. s.length)
+    {
+        if (i > 0 && isWordChar(s[i - 1]))
+            continue;
+        mask |= spamTermMaskAt(s, i);
+    }
+    return spamHitCount(mask);
+}
+
+unittest
+{
+    // Spam terms must match whole words. Substring matching flags ordinary
+    // descriptions: "backlinks parser" contains "backlink" and "assignment
+    // helpers" contains "assignment help".
+    assert(countSpamTerms("backlinks parser for link graphs") == 0);
+    assert(countSpamTerms("assignment helpers for students") == 0);
+    assert(countSpamTerms("no spam here at all") == 0);
+    assert(countSpamTerms("") == 0);
+
+    // Whole words still match, case-insensitively.
+    assert(countSpamTerms("casino") == 1);
+    assert(countSpamTerms("CASINO") == 1);
+    assert(countSpamTerms("an escort mission system") == 1);
+    assert(countSpamTerms("buy now") == 1);
+    assert(countSpamTerms("buy now, cheap price") == 2);
+
+    // A term at the very start or end of the string is still a whole word.
+    assert(countSpamTerms("casino royale") == 1);
+    assert(countSpamTerms("a casino") == 1);
+    // A sub-term inside a matched longer term counts once, not twice.
+    assert(countSpamTerms("online casino") == 1);
+    assert(countSpamTerms("casino online") == 1);
+    assert(countSpamTerms("online casino and a casino") == 1);
+    assert(countSpamTerms("casino and online casino") == 1);
 }
 
 pure nothrow @nogc @safe
@@ -319,18 +503,18 @@ pure nothrow @nogc @safe
 Str urlDomain(Str url)
 {
     size_t i = 0;
-    // Skip scheme (http/https), tolerating JSON-escaped slashes.
-    if (startsWithI(url, "https://") || startsWithI(url, "http://"))
-    {
-        while (i < url.length && url[i] != ':')
-            ++i;
-        if (i < url.length)
-            ++i; // ':'
-        while (i < url.length && (url[i] == '/' || url[i] == '\\'))
-            ++i;
-    }
-    else
+    // Skip the scheme (http/https), tolerating JSON-escaped slashes. Dump
+    // readmes keep their JSON escapes, so the URL may read `https:\/\/...`;
+    // requiring the literal `//` here would blank every domain in the dump.
+    if (!startsWithI(url, "http:") && !startsWithI(url, "https:"))
         return null;
+    while (i < url.length && url[i] != ':')
+        ++i;
+    if (i >= url.length)
+        return null;
+    ++i; // ':'
+    while (i < url.length && (url[i] == '/' || url[i] == '\\'))
+        ++i;
 
     size_t start = i;
     while (i < url.length)
@@ -369,4 +553,19 @@ Str trimUrlEnd(Str url)
             break;
     }
     return url[0 .. b];
+}
+
+unittest
+{
+    // `float.init` is NaN in D, so an uninitialized float field anywhere in the
+    // scoring core would reach `risk`, and `NaN >= threshold` is false — a
+    // silent "not spam". The clamps must therefore never return NaN.
+    assert(clamp01(float.nan) == 0.5f);
+    assert(clamp100(float.nan) == 50.0f);
+    assert(clamp01(-1.0f) == 0.0f);
+    assert(clamp01(2.0f) == 1.0f);
+    assert(clamp01(0.25f) == 0.25f);
+    assert(clamp100(-5.0f) == 0.0f);
+    assert(clamp100(150.0f) == 100.0f);
+    assert(clamp100(42.5f) == 42.5f);
 }

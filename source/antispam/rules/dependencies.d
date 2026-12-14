@@ -24,22 +24,10 @@ struct DepStats
     uint popularCount;
     uint unknownCount;
     uint pathOrGitCount;
-    uint exactCount;
-    uint broadCount;
     float risk;
 }
 
 enum popularDependencyDownloads = 1000;
-
-pure nothrow @nogc @safe
-private float clamp01(float v)
-{
-    if (v < 0.0f)
-        return 0.0f;
-    if (v > 1.0f)
-        return 1.0f;
-    return v;
-}
 
 private pure nothrow @nogc @safe
 size_t findDepIndex(const DepInfo[] known, Str name)
@@ -60,19 +48,6 @@ bool isPathOrGit(Str spec)
         containsI(spec, ".git");
 }
 
-private pure nothrow @nogc @safe
-bool isExact(Str spec)
-{
-    return startsWith(spec, "==");
-}
-
-private pure nothrow @nogc @safe
-bool isBroad(Str spec)
-{
-    Str s = trim(spec);
-    return s.length == 0 || contains(s, "*") || ieq(s, "~master") ||
-        ieq(s, ">=0.0.0");
-}
 
 /// Score the dependencies of one package.
 pure nothrow @nogc @safe
@@ -94,10 +69,6 @@ DepStats analyzeDependencies(const PackageFacts* facts, const DepInfo[] known)
 
         if (isPathOrGit(spec))
             ++st.pathOrGitCount;
-        if (isExact(spec))
-            ++st.exactCount;
-        if (isBroad(spec))
-            ++st.broadCount;
 
         size_t knownIndex = findDepIndex(known, name);
         if (knownIndex == size_t.max || known[knownIndex].downloads <= 0)
